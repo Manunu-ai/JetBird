@@ -370,6 +370,19 @@ class MainActivity : Activity() {
         batteryWarning = warning
         sections.add(warning)
         refreshBatteryWarning()
+        val bgftCard = row().apply {
+            background = round(card, 16, line)
+            padding(16, 14, 14, 14)
+            add(column().apply {
+                add(text("Servir PKG a PS4 (BGFT)", 17, 700, ink).oneLine())
+                space(2)
+                add(text("Envía 1 .pkg por Hotspot para jugar mientras instala.", 13, 400, muted).oneLine())
+            }, 0, -2, 1f)
+            add(icon("right", 22, muted), 28, 28)
+            tap("Servir PKG a PS4", 16) { startActivity(Intent(this@MainActivity, LocalPkgActivity::class.java)) }
+        }
+        sections.add(bgftCard)
+        sections.space(12)
         val searchBar = row().apply { background = round(d.search, 16); padding(12, 0, 8, 0) }
         searchBar.add(icon("search", 23, muted), 32, 42)
         val searchField = edit(tr("Search files"), query, 20).apply {
@@ -711,6 +724,7 @@ class MainActivity : Activity() {
     }
 
     private fun showAppMenu(anchor: View) = menu(anchor, 232, -6, -6, listOf(
+        MenuOption("Servir PKG (BGFT)", "external") { startActivity(Intent(this, LocalPkgActivity::class.java)) },
         MenuOption(tr("Browser"), "globe") { openBrowser() },
         MenuOption(tr("Guide"), "external") { openExternal(PROJECT) },
         MenuOption(tr("Check for Updates"), "refresh") { checkUpdates() }

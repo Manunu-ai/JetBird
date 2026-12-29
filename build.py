@@ -192,7 +192,7 @@ def main():
                     apk_zip.write(license_file, "assets/licenses/kotlin/" + filename)
         aligned = work / "aligned.apk"
         run(align, "-P", "16", "-f", "4", unsigned, aligned)
-        apk = args.output / ("JetBird-debug.apk" if args.debug else "JetBird.apk")
+        apk = args.output / ("JetBird-Next-debug.apk" if args.debug else "JetBird-Next.apk")
         run("java", "-jar", signer, "sign", "--ks", key, *signing, "--out", apk, aligned)
         run("java", "-jar", signer, "verify", "--verbose", apk)
         print(f"Built {apk}")
