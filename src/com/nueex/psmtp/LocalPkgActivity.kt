@@ -94,7 +94,7 @@ class LocalPkgActivity : Activity() {
     }
 
     private fun buildUi() = with(d) {
-        val root = frame().apply { setBackgroundColor(background) }
+        val root = frame().apply { setBackgroundColor(d.background) }
         val scroll = ScrollView(this@LocalPkgActivity)
         val body = column().apply { padding(20, 48, 20, 32) }
         scroll.addView(body)
