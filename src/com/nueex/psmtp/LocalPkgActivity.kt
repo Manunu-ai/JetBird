@@ -31,14 +31,21 @@ class LocalPkgActivity : Activity() {
     private companion object {
         const val PICK_PKG = 41
         const val REQ_NOTIFICATIONS = 42
+        const val REQ_SCAN_QR = 43
     }
 
     private lateinit var d: Design
     private val prefs by lazy { getSharedPreferences("local_pkg_sender", MODE_PRIVATE) }
+    private val pairPrefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private val uiPrefs by lazy { getSharedPreferences("appearance", MODE_PRIVATE) }
     private var selectedUri: Uri? = null
     private var selectedName = ""
     private var pendingStart = false
+    private var pairingBusy = false
+    private var pushingUrl = false
+    private var pairedConsoleIp = ""
+    private var pairStatusText = ""
+    private var pairErrorText = ""
 
     private lateinit var fileLabel: TextView
     private lateinit var statusBadge: TextView
@@ -49,6 +56,11 @@ class LocalPkgActivity : Activity() {
     private lateinit var startStopBtn: TextView
     private lateinit var batteryCard: LinearLayout
     private lateinit var copyBtn: TextView
+    private lateinit var pairBadge: TextView
+    private lateinit var pairInfoLabel: TextView
+    private lateinit var pairErrorLabel: TextView
+    private lateinit var scanQrBtn: TextView
+    private lateinit var pushUrlBtn: TextView
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -76,6 +88,7 @@ class LocalPkgActivity : Activity() {
             selectedUri = runCatching { Uri.parse(active.uriString) }.getOrNull()
             selectedName = active.displayName
         }
+        loadSavedPair()
         buildUi()
         val filter = IntentFilter(LocalPkgService.STATE_CHANGED)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
@@ -167,6 +180,31 @@ class LocalPkgActivity : Activity() {
         body.add(serverCard)
         body.space(14)
 
+        // QR pairing & 1-tap push card (eliminates typing IPs on PS4)
+        val pairCard = column().apply {
+            background = round(card, 18)
+            padding(18, 16, 18, 16)
+            val pRow = row()
+            pRow.add(text("ENLACE QR CON PS4 (CERO TECLEO)", 12, 700, muted), 0, -2, 1f)
+            pairBadge = text("SIN ENLAZAR", 12, 700, muted)
+            pRow.add(pairBadge)
+            add(pRow)
+            space(8)
+            pairInfoLabel = text("Escanea el QR de PS MTP Explorer Next (Settings → Download Mode → Wireless) una sola vez.", 14, 400, subtle)
+            add(pairInfoLabel)
+            pairErrorLabel = text("", 13, 600, 0xffe53935.toInt()).apply { visibility = View.GONE }
+            space(4)
+            add(pairErrorLabel)
+            space(12)
+            scanQrBtn = pill("Escanear QR de PS4", 15, elevated, ink, 650) { launchQrScan() }
+            add(scanQrBtn, -1, 44)
+            space(8)
+            pushUrlBtn = pill("Enviar URL a PS4 ahora", 16, button, onButton, 700) { pushUrlToPs4() }
+            add(pushUrlBtn, -1, 48)
+        }
+        body.add(pairCard)
+        body.space(14)
+
         // 3-step quick instructions
         val guide = column().apply {
             background = round(card, 18)
@@ -177,7 +215,7 @@ class LocalPkgActivity : Activity() {
             space(4)
             add(text("2. Elige el .pkg arriba e inicia el servidor.", 14, 400, subtle))
             space(4)
-            add(text("3. En PS MTP Explorer Next: Triángulo → Install from URL → escribe la URL corta → Start BGFT. Cuando salga en Descargas, cierra la app y juega.", 14, 400, subtle))
+            add(text("3. En PS MTP Explorer Next activa Wireless en Settings y escanea el QR aquí (o pulsa Enviar URL a PS4 si ya está enlazada). Confirma con X en el televisor.", 14, 400, subtle))
         }
         body.add(guide)
 
@@ -209,7 +247,122 @@ class LocalPkgActivity : Activity() {
                 LocalPkgService.stop(this)
             }
             refreshUi()
+        } else if (requestCode == REQ_SCAN_QR && resultCode == RESULT_OK) {
+            val qrValue = data?.getStringExtra("pairing").orEmpty()
+            val pair = WirelessPair.fromQr(qrValue, ::localAddress)
+            if (pair == null) {
+                pairErrorText = "Código QR inválido. Asegúrate de escanear el QR de PS MTP Explorer Next."
+                refreshUi()
+                return
+            }
+            pairFromQr(pair)
         }
+    }
+
+    private fun loadSavedPair() {
+        val active = WirelessPair.active
+        if (active != null) {
+            pairedConsoleIp = active.address.hostAddress.orEmpty()
+            return
+        }
+        val ip = pairPrefs.getString("last_console", "").orEmpty()
+        val sealed = pairPrefs.getString("wireless_credentials", "").orEmpty()
+        if (ip.isEmpty() || sealed.isEmpty()) return
+        val addr = localAddress(ip) ?: return
+        val restored = runCatching { WirelessPair.restore(addr, sealed) }.getOrNull() ?: return
+        WirelessPair.active = restored
+        pairedConsoleIp = ip
+    }
+
+    private fun launchQrScan() {
+        pairErrorText = ""
+        startActivityForResult(Intent(this, QrScanActivity::class.java), REQ_SCAN_QR)
+    }
+
+    private fun pairFromQr(pair: WirelessPair) {
+        pairingBusy = true
+        pairErrorText = ""
+        pairStatusText = "Verificando enlace con ${pair.address.hostAddress}..."
+        refreshUi()
+        Thread({
+            val err = runCatching { pair.probe() }.exceptionOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                pairingBusy = false
+                if (err != null) {
+                    pairStatusText = ""
+                    pairErrorText = err.message ?: "No se pudo conectar con la PS4. Mantén Wireless activo."
+                    refreshUi()
+                    return@runOnUiThread
+                }
+                WirelessPair.active = pair
+                pairedConsoleIp = pair.address.hostAddress.orEmpty()
+                val sealed = runCatching { pair.sealedCredentials() }.getOrNull()
+                pairPrefs.edit()
+                    .putString("transfer_mode", "wireless")
+                    .putString("last_console", pairedConsoleIp)
+                    .putString("wireless_credentials", sealed)
+                    .apply()
+                pairStatusText = "Enlazada con PS4 ($pairedConsoleIp)."
+                pairErrorText = ""
+                refreshUi()
+                // Cero fricción: si el servidor HTTP ya está corriendo, envía la URL al instante
+                if (LocalPkgService.snapshot.running) {
+                    pushUrlToPs4()
+                }
+            }
+        }, "LocalPkg-QrPair").start()
+    }
+
+    private fun bestUrlForConsole(consoleIp: String, s: LocalPkgSnapshot): String {
+        val candidates = if (s.ips.isNotEmpty()) s.ips else HotspotIp.candidates()
+        val prefix = consoleIp.substringBeforeLast('.', "")
+        val matched = if (prefix.isNotEmpty()) candidates.firstOrNull { it.ip.startsWith("$prefix.") } else null
+        val chosen = matched?.ip ?: s.selectedIp.ifEmpty { candidates.firstOrNull()?.ip.orEmpty() }
+        if (chosen.isNotEmpty() && chosen != s.selectedIp && s.running) {
+            LocalPkgService.selectIp(this, chosen)
+        }
+        return if (chosen.isNotEmpty()) "http://$chosen:${s.port}${LocalPkgServer.SHORT_PATH}" else s.shortUrl
+    }
+
+    private fun pushUrlToPs4() {
+        val s = LocalPkgService.snapshot
+        if (!s.running) {
+            pairErrorText = "Inicia primero el servidor HTTP."
+            refreshUi()
+            return
+        }
+        val pair = WirelessPair.active
+        if (pair == null) {
+            launchQrScan()
+            return
+        }
+        val targetUrl = bestUrlForConsole(pair.address.hostAddress.orEmpty(), s)
+        if (targetUrl.isEmpty()) {
+            pairErrorText = "No se detectó IP local (activa el Hotspot)."
+            refreshUi()
+            return
+        }
+        pushingUrl = true
+        pairErrorText = ""
+        pairStatusText = "Enviando $targetUrl a ${pair.address.hostAddress}..."
+        refreshUi()
+        Thread({
+            val err = runCatching { pair.pushBgftUrl(targetUrl, s.displayName) }.exceptionOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                pushingUrl = false
+                if (err != null) {
+                    pairStatusText = ""
+                    pairErrorText = err.message ?: "No se pudo enviar la URL a la PS4."
+                } else {
+                    pairErrorText = ""
+                    pairStatusText = "URL enviada (${pair.address.hostAddress}). Pulsa X en la PS4 para iniciar BGFT."
+                    Toast.makeText(this, "URL enviada a la PS4. Confirma con X.", Toast.LENGTH_LONG).show()
+                }
+                refreshUi()
+            }
+        }, "LocalPkg-PushUrl").start()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -321,6 +474,42 @@ class LocalPkgActivity : Activity() {
             errorLabel.visibility = View.VISIBLE
         } else {
             errorLabel.visibility = View.GONE
+        }
+
+        val activePair = WirelessPair.active
+        val isPaired = activePair != null
+        val consoleIp = activePair?.address?.hostAddress.orEmpty().ifEmpty { pairedConsoleIp }
+        pairBadge.text = when {
+            pairingBusy -> "ENLAZANDO..."
+            pushingUrl -> "ENVIANDO..."
+            isPaired -> "ENLAZADA"
+            else -> "SIN ENLAZAR"
+        }
+        pairBadge.setTextColor(when {
+            pairingBusy || pushingUrl -> 0xffef6c00.toInt()
+            isPaired -> 0xff2e7d32.toInt()
+            else -> muted
+        })
+        pairInfoLabel.text = when {
+            pairStatusText.isNotEmpty() -> pairStatusText
+            isPaired -> "PS4 enlazada: $consoleIp. Pulsa 'Enviar URL a PS4 ahora' para abrir la confirmación en el televisor sin escribir nada."
+            else -> "Escanea el QR de PS MTP Explorer Next (Settings → Download Mode → Wireless) una sola vez."
+        }
+        if (pairErrorText.isNotEmpty()) {
+            pairErrorLabel.text = pairErrorText
+            pairErrorLabel.visibility = View.VISIBLE
+        } else {
+            pairErrorLabel.visibility = View.GONE
+        }
+        scanQrBtn.isEnabled = !pairingBusy && !pushingUrl
+        scanQrBtn.alpha = if (scanQrBtn.isEnabled) 1f else 0.5f
+        scanQrBtn.text = if (isPaired) "Re-escanear QR de PS4" else "Escanear QR de PS4"
+        pushUrlBtn.isEnabled = s.running && !pairingBusy && !pushingUrl
+        pushUrlBtn.alpha = if (pushUrlBtn.isEnabled) 1f else 0.5f
+        pushUrlBtn.text = when {
+            pushingUrl -> "Enviando URL..."
+            !isPaired -> "Escanear QR y enviar URL"
+            else -> "Enviar URL a PS4 ahora"
         }
     }
 

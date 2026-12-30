@@ -33,19 +33,53 @@ internal class WirelessPair internal constructor(val address: InetAddress, priva
         }
     }
 
-    fun open(socket: Socket, transfer: Boolean): SSLSocket {
-        val tls = openTls(socket, address, pin, transfer)
+    fun open(socket: Socket, transfer: Boolean): SSLSocket = open(socket, if (transfer) 1 else 0)
+
+    fun open(socket: Socket, mode: Int): SSLSocket {
+        val tls = openTls(socket, address, pin, mode == 1)
         try {
             val out = DataOutputStream(tls.outputStream)
             out.writeInt(0x50534c31) // PSL1
             out.write(secret)
-            out.writeByte(if (transfer) 1 else 0)
+            out.writeByte(mode)
             out.flush()
             checkReply(DataInputStream(tls.inputStream))
             return tls
         } catch (error: Exception) {
             runCatching { tls.close() }
             throw error
+        }
+    }
+
+    fun pushBgftUrl(url: String, displayName: String) {
+        val urlBytes = url.toByteArray(Charsets.UTF_8)
+        require(urlBytes.isNotEmpty() && urlBytes.size < 1024) { "URL inválida o demasiado larga." }
+        var nameBytes = displayName.toByteArray(Charsets.UTF_8)
+        if (nameBytes.size > 255) {
+            var trimmed = displayName
+            while (trimmed.isNotEmpty() && trimmed.toByteArray(Charsets.UTF_8).size > 255) {
+                trimmed = trimmed.dropLast(1)
+            }
+            nameBytes = trimmed.toByteArray(Charsets.UTF_8)
+        }
+        Socket().use { socket ->
+            val tls = try {
+                open(socket, 2)
+            } catch (err: TransferError) {
+                throw err
+            } catch (_: IOException) {
+                throw TransferError("La PS4 no aceptó el envío de URL. Actualiza PS MTP Explorer Next en tu PS4 y mantén Wireless activo.")
+            }
+            tls.use {
+                it.soTimeout = 8_000
+                val out = DataOutputStream(it.outputStream)
+                out.writeShort(urlBytes.size)
+                out.writeShort(nameBytes.size)
+                out.write(urlBytes)
+                if (nameBytes.isNotEmpty()) out.write(nameBytes)
+                out.flush()
+                checkReply(DataInputStream(it.inputStream))
+            }
         }
     }
 
