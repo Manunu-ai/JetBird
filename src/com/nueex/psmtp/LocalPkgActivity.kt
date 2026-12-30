@@ -456,9 +456,21 @@ class LocalPkgActivity : Activity() {
         if (s.running) {
             val client = s.lastClientIp.ifEmpty { "—" }
             val range = s.lastRange.ifEmpty { "—" }
-            statsLabel.text = "Enviado: ${displayBytes(s.bytesServed)}  ·  Vel: ${displayBytes(s.speedBps)}/s\n" +
-                "Peticiones: ${s.totalRequests}  ·  Activas: ${s.activeConnections}  ·  PS4: $client\n" +
-                "Último rango: $range"
+            val readTxt = if (s.readSpeedBps > 0) "${displayBytes(s.readSpeedBps)}/s" else "—"
+            val writeTxt = if (s.writeSpeedBps > 0) "${displayBytes(s.writeSpeedBps)}/s" else "—"
+            val avgTxt = if (s.avgReqBytes > 0) displayBytes(s.avgReqBytes) else "—"
+            val diag = when {
+                s.speedBps > 0 && s.writeSpeedBps in 1..(6L * 1024 * 1024) && s.readSpeedBps >= 20L * 1024 * 1024 ->
+                    "\nDiagnóstico: Cuello en Red/Wi-Fi (prueba Hotspot 5 GHz o router)."
+                s.speedBps > 0 && s.readSpeedBps in 1..(10L * 1024 * 1024) ->
+                    "\nDiagnóstico: Cuello en lectura del teléfono (${s.sourceMode})."
+                else -> ""
+            }
+            statsLabel.text = "Enviado: ${displayBytes(s.bytesServed)}  ·  Total: ${displayBytes(s.speedBps)}/s\n" +
+                "Disco (read): $readTxt  ·  Red (write): $writeTxt\n" +
+                "Req: ${s.totalRequests} (prom $avgTxt)  ·  Keep-Alive: ${s.keepAliveHits}  ·  Fuente: ${s.sourceMode}\n" +
+                "Activas: ${s.activeConnections}  ·  PS4: $client  ·  Buffer: 1 MiB ×2\n" +
+                "Último rango: $range$diag"
             startStopBtn.text = "Detener servidor"
             startStopBtn.background = round(0xffb71c1c.toInt(), 64)
             startStopBtn.setTextColor(Color.WHITE)

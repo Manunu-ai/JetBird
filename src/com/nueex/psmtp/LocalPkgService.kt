@@ -30,7 +30,12 @@ internal data class LocalPkgSnapshot(
     val selectedIp: String = "",
     val bytesServed: Long = 0,
     val speedBps: Long = 0,
+    val readSpeedBps: Long = 0,
+    val writeSpeedBps: Long = 0,
     val totalRequests: Int = 0,
+    val keepAliveHits: Int = 0,
+    val avgReqBytes: Long = 0,
+    val sourceMode: String = "SAF",
     val activeConnections: Int = 0,
     val lastClientIp: String = "",
     val lastRange: String = "",
@@ -79,10 +84,15 @@ class LocalPkgService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var lastSampleMs = 0L
     private var lastSampleBytes = 0L
+    private var lastReadBytes = 0L
+    private var lastReadNs = 0L
+    private var lastWriteBytes = 0L
+    private var lastWriteNs = 0L
     private var lastWakeMs = 0L
     private var selectedIpOverride = ""
     private var foreground = false
     private var lastNotifiedAt = 0L
+    @Volatile private var lastBroadcastAt = 0L
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -91,8 +101,18 @@ class LocalPkgService : Service() {
             val m = srv.metrics()
             val dt = (now - lastSampleMs).coerceAtLeast(1L)
             val speed = if (lastSampleMs == 0L) 0L else (((m.bytesServed - lastSampleBytes).coerceAtLeast(0L) * 1000L) / dt)
+            val dReadB = (m.readBytesTotal - lastReadBytes).coerceAtLeast(0L)
+            val dReadNs = (m.readNsTotal - lastReadNs).coerceAtLeast(0L)
+            val readSpeed = if (dReadNs > 0L) ((dReadB * 1_000_000_000L) / dReadNs) else 0L
+            val dWriteB = (m.writeBytesTotal - lastWriteBytes).coerceAtLeast(0L)
+            val dWriteNs = (m.writeNsTotal - lastWriteNs).coerceAtLeast(0L)
+            val writeSpeed = if (dWriteNs > 0L) ((dWriteB * 1_000_000_000L) / dWriteNs) else 0L
             lastSampleMs = now
             lastSampleBytes = m.bytesServed
+            lastReadBytes = m.readBytesTotal
+            lastReadNs = m.readNsTotal
+            lastWriteBytes = m.writeBytesTotal
+            lastWriteNs = m.writeNsTotal
             if (now - lastWakeMs >= 60_000L) renewWake(now)
             val ips = HotspotIp.candidates()
             val ip = when {
@@ -106,7 +126,12 @@ class LocalPkgService : Service() {
                 selectedIp = ip,
                 bytesServed = m.bytesServed,
                 speedBps = speed,
+                readSpeedBps = readSpeed,
+                writeSpeedBps = writeSpeed,
                 totalRequests = m.totalRequests,
+                keepAliveHits = m.keepAliveHits,
+                avgReqBytes = m.avgReqBytes,
+                sourceMode = m.sourceMode,
                 activeConnections = m.activeConnections,
                 lastClientIp = m.lastClientIp,
                 lastRange = m.lastRange,
@@ -178,34 +203,57 @@ class LocalPkgService : Service() {
         acquireLocks()
         Thread({
             var pfd: ParcelFileDescriptor? = null
+            var directFile: java.io.RandomAccessFile? = null
             try {
-                pfd = contentResolver.openFileDescriptor(uri, "r")
-                    ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado.")
-                val probe = ParcelFileDescriptor.AutoCloseInputStream(pfd.dup())
-                val size = probe.use { LocalPkgServer.validatePkg(it.channel) }
-                val srv = LocalPkgServer(pfd, displayName, size, preferredPort = 8080) {
-                    main.post { if (server != null) broadcast() }
+                // Prefer direct filesystem channel when readable to reduce SAF Binder IPC overhead.
+                val directPath = resolveDirectPath(uri)
+                val srv = if (directPath != null) {
+                    val opened = runCatching { java.io.RandomAccessFile(directPath, "r") }.getOrNull()
+                    if (opened != null) {
+                        directFile = opened
+                        val size = LocalPkgServer.validatePkg(opened.channel)
+                        val created = LocalPkgServer(opened, opened.channel, displayName, size, "Directo", preferredPort = 8080) {
+                            throttledBroadcast()
+                        }
+                        directFile = null
+                        created
+                    } else null
+                } else null
+                val finalSrv = srv ?: run {
+                    pfd = contentResolver.openFileDescriptor(uri, "r")
+                        ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado.")
+                    val probe = ParcelFileDescriptor.AutoCloseInputStream(pfd!!.dup())
+                    val size = probe.use { LocalPkgServer.validatePkg(it.channel) }
+                    val created = LocalPkgServer.fromPfd(pfd!!, displayName, size, preferredPort = 8080) {
+                        throttledBroadcast()
+                    }
+                    pfd = null // owned by server now
+                    created
                 }
-                pfd = null // owned by srv now
-                srv.start()
+                finalSrv.start()
                 main.post {
                     if (server != null) {
-                        srv.close()
+                        finalSrv.close()
                         return@post
                     }
-                    server = srv
+                    server = finalSrv
                     lastSampleMs = SystemClock.elapsedRealtime()
                     lastSampleBytes = 0L
+                    lastReadBytes = 0L
+                    lastReadNs = 0L
+                    lastWriteBytes = 0L
+                    lastWriteNs = 0L
                     lastNotifiedAt = 0L
                     val ips = HotspotIp.candidates()
                     snapshot = LocalPkgSnapshot(
                         running = true,
                         displayName = displayName,
                         uriString = uri.toString(),
-                        pkgSize = size,
-                        port = srv.port,
+                        pkgSize = finalSrv.pkgSize,
+                        port = finalSrv.port,
                         ips = ips,
-                        selectedIp = ips.firstOrNull()?.ip ?: "127.0.0.1"
+                        selectedIp = ips.firstOrNull()?.ip ?: "127.0.0.1",
+                        sourceMode = finalSrv.sourceMode
                     )
                     if (notifications.areNotificationsEnabled()) {
                         notifications.notify(NOTIFICATION_ID, buildNotification(snapshot))
@@ -215,6 +263,7 @@ class LocalPkgService : Service() {
                     main.postDelayed(ticker, 1000L)
                 }
             } catch (err: Exception) {
+                runCatching { directFile?.close() }
                 runCatching { pfd?.close() }
                 main.post {
                     snapshot = snapshot.copy(running = false, error = err.message ?: "Error iniciando servidor HTTP.")
@@ -223,6 +272,25 @@ class LocalPkgService : Service() {
                 }
             }
         }, "LocalPkg-Start").start()
+    }
+
+    private fun resolveDirectPath(uri: Uri): String? {
+        if (uri.scheme == "file") return uri.path
+        if (uri.authority == "com.android.externalstorage.documents") {
+            val docId = runCatching { android.provider.DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+            if (docId.startsWith("primary:")) {
+                val rel = docId.substringAfter("primary:")
+                return "/storage/emulated/0/$rel"
+            }
+        }
+        return null
+    }
+
+    private fun throttledBroadcast() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBroadcastAt < 250L) return
+        lastBroadcastAt = now
+        main.post { if (server != null) broadcast() }
     }
 
     private fun acquireLocks() {
